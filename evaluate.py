@@ -1,0 +1,87 @@
+"""Score an extractor on elek-bench: word F1 against main_content, and the share of "with" snippets found and
+"without" snippets avoided. Tokens are Unicode words; scripts written without spaces (Chinese, Japanese,
+Thai, Lao, Khmer, Myanmar) count one token per character. Results per page, language, script and tier.
+
+Usage: python evaluate.py DATA_DIR --split test --pred PRED_DIR      (PRED_DIR/<file_id>.txt per page)
+   or: python evaluate.py DATA_DIR --split test --extractor elek|resiliparse|trafilatura
+"""
+import argparse, collections, json, re, sys
+from pathlib import Path
+
+NOSP = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]")
+TOK = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]|[^\W\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]+")
+
+
+def tokens(t):
+    return TOK.findall(t.lower())
+
+
+def f1(pred, gold):
+    p, g = collections.Counter(tokens(pred)), collections.Counter(tokens(gold))
+    if not p or not g:
+        return (1.0, 1.0, 1.0) if not p and not g else (0.0, 0.0, 0.0)
+    o = sum((p & g).values())
+    pr, rc = o / sum(p.values()), o / sum(g.values())
+    return pr, rc, (2 * pr * rc / (pr + rc) if o else 0.0)
+
+
+def norm(t):
+    return re.sub(r"\s+", " ", t).strip().lower()
+
+
+def extract(name, html):
+    if name == "elek":
+        import elek
+        return elek.extract(html)
+    if name == "resiliparse":
+        from resiliparse.extract.html2text import extract_plain_text
+        from resiliparse.parse.encoding import bytes_to_str, detect_encoding
+        return extract_plain_text(bytes_to_str(html, detect_encoding(html)), main_content=True)
+    if name == "trafilatura":
+        import trafilatura
+        return trafilatura.extract(html) or ""
+    raise SystemExit("unknown extractor " + name)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("data")
+    ap.add_argument("--split", default="test")
+    ap.add_argument("--pred")
+    ap.add_argument("--extractor")
+    ap.add_argument("--top", type=int, default=30, help="languages counted as top languages")
+    a = ap.parse_args()
+    root = Path(a.data) / a.split
+    rows = []
+    for gf in sorted((root / "ground-truth").glob("*.json")):
+        g = json.load(open(gf, encoding="utf-8"))
+        if a.pred:
+            pf = Path(a.pred) / (g["file_id"] + ".txt")
+            out = pf.read_text(encoding="utf-8") if pf.exists() else ""
+        else:
+            out = extract(a.extractor, (root / "html" / (g["file_id"] + ".html")).read_bytes())
+        p, r, f = f1(out, g["main_content"])
+        no = norm(out)
+        w = sum(norm(s) in no for s in g["with"]) / len(g["with"]) if g["with"] else None
+        wo = sum(norm(s) not in no for s in g["without"]) / len(g["without"]) if g["without"] else None
+        rows.append((g["language"], p, r, f, w, wo))
+    cnt = collections.Counter(l for l, *_ in rows)
+    top = {l for l, _ in cnt.most_common(a.top)}
+    groups = collections.defaultdict(list)
+    for x in rows:
+        l = x[0]
+        groups["all"].append(x)
+        groups["zxx (code, data)" if l.startswith("zxx_") else ("top %d languages" % a.top if l in top else "other languages")].append(x)
+        groups["script " + l.split("_")[-1]].append(x)
+        groups["lang " + l].append(x)
+    mean = lambda v: sum(v) / len(v) if v else float("nan")
+    print("| group | pages | F1 | P | R | with | without |\n|---|---|---|---|---|---|---|")
+    order = sorted(groups, key=lambda k: (not k == "all", k.startswith("lang "), k.startswith("script "), -len(groups[k])))
+    for k in order:
+        v = groups[k]
+        print("| %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f |" % (k, len(v), mean([x[3] for x in v]), mean([x[1] for x in v]), mean([x[2] for x in v]),
+              mean([x[4] for x in v if x[4] is not None]), mean([x[5] for x in v if x[5] is not None])))
+
+
+if __name__ == "__main__":
+    main()
