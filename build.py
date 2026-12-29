@@ -2,7 +2,11 @@
 Usage: build.py WARC_DIR SEL.pkl SIBLINGS.pkl OUT_DIR
 A block (elek's segmentation, all blocks) is boilerplate if its text is on >= 2 sibling pages of the host (all
 siblings if fewer); siblings sharing >= 70% of the page's text are near-copies and not used. Other blocks are content if >= 3 of 5 extractors keep them: Resiliparse, Trafilatura,
-rs-trafilatura, the Atlantic-CC extractor, elek rules (model=False)."""
+rs-trafilatura, the Atlantic-CC extractor, elek rules (model=False).
+_internal.blocks keeps every block as [text, template, voters] (voters: r resiliparse, t trafilatura,
+s rs-trafilatura, a Atlantic-CC, e elek rules), so the gold can be rebuilt, e.g. without one voter.
+The voters' outputs are written to PRED_DIR/<split>/<voter>/<file_id>.txt when PRED_DIR is given.
+Usage: build.py WARC_DIR SEL.pkl SIBLINGS.pkl OUT_DIR [PRED_DIR]"""
 import sys, os, re, json, zlib, pickle, hashlib, collections, random
 from multiprocessing import Pool
 import os
@@ -11,7 +15,8 @@ import elek, trafilatura, rs_trafilatura
 from resiliparse.extract.html2text import extract_plain_text
 from resiliparse.parse.encoding import bytes_to_str, detect_encoding
 from resiliparse.parse.html import HTMLTree
-WD, SELF, SIBF, OUT = sys.argv[1:5]
+WD, SELF, SIBF, OUT = sys.argv[1:5]; PRED = sys.argv[5] if len(sys.argv) > 5 else None
+VOTERS = "rtsae"; VNAME = ["resiliparse", "trafilatura", "rs-trafilatura", "atlantic-cc", "elek-rules"]
 SEL = pickle.load(open(SELF, "rb")); SIB = pickle.load(open(SIBF, "rb"))
 N = lambda s: re.sub(r"[\s#*>|`_\-]+", " ", s).strip().lower()
 NOSP = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]")
@@ -49,10 +54,10 @@ def gold(i):
     for t, n in own:
         if len(n) < 2: continue
         tmpl = need > 0 and sum(n in s for s in sibs) >= need
-        votes = sum(n in o for o in norm)
-        blocks.append((t, n, tmpl, votes))
+        vs = "".join(c for c, o in zip(VOTERS, norm) if n in o)
+        blocks.append((t, n, tmpl, len(vs), vs))
     seen, content = set(), []
-    for t, n, tmpl, v in blocks:
+    for t, n, tmpl, v, vs in blocks:
         if not tmpl and v >= 3 and n not in seen: content.append((t, v)); seen.add(n)
     main = "\n\n".join(t for t, v in content)
     if sum(c.isalpha() for c in main) < 50: return None
@@ -63,7 +68,7 @@ def gold(i):
         if s and s not in w: w.append(s)
         if len(w) >= 5: break
     wo = []
-    for t, n, tmpl, v in sorted(blocks, key=lambda x: -len(x[0])):
+    for t, n, tmpl, v, vs in sorted(blocks, key=lambda x: -len(x[0])):
         if not tmpl: continue
         s = snippet(t, rnd)
         if s and N(s) not in nm and s not in wo: wo.append(s)
@@ -72,7 +77,8 @@ def gold(i):
     return {"url": p["url"], "language": p["top"] if p["zxx_page"] else p["lang"], "glotlid_top": p["top"],
             "schema_types": p["types"], "siblings": len(sibs),
             "main_content": main, "with": w, "without": wo,
-            "agreement_5of5": round(sum(len(t) for t, v in content if v == 5) / max(allc, 1), 3)}
+            "agreement_5of5": round(sum(len(t) for t, v in content if v == 5) / max(allc, 1), 3),
+            "_internal": {"blocks": [[t, tmpl, vs] for t, n, tmpl, v, vs in blocks]}}, outs
 if __name__ == "__main__":
     by = collections.defaultdict(list)
     for i, p in enumerate(SEL): by[p["warc"]].append((p["rec"], i))
@@ -85,6 +91,7 @@ if __name__ == "__main__":
     kept = collections.Counter()
     for i, g in enumerate(G):
         if g is None: continue
+        g, outs = g
         split = "test" if int(hashlib.md5(SEL[i]["host"].encode()).hexdigest(), 16) % 10 < 3 else "dev"
         fid = "%05d" % i
         for d in ("html", "ground-truth"): os.makedirs(os.path.join(OUT, split, d), exist_ok=True)
@@ -92,4 +99,8 @@ if __name__ == "__main__":
         g["file_id"] = fid
         json.dump(g, open(os.path.join(OUT, split, "ground-truth", fid + ".json"), "w"), ensure_ascii=False, indent=1)
         kept[split] += 1
+        if PRED:
+            for name, o in zip(VNAME, outs):
+                d = os.path.join(PRED, split, name); os.makedirs(d, exist_ok=True)
+                open(os.path.join(d, fid + ".txt"), "w", encoding="utf-8").write(o)
     print("kept", dict(kept), "dropped", sum(g is None for g in G))

@@ -3,7 +3,9 @@
 Thai, Lao, Khmer, Myanmar) count one token per character. Results per page, language, script and tier.
 
 Usage: python evaluate.py DATA_DIR --split test --pred PRED_DIR      (PRED_DIR/<file_id>.txt per page)
-   or: python evaluate.py DATA_DIR --split test --extractor elek|resiliparse|trafilatura
+   or: python evaluate.py DATA_DIR --split test --extractor elek|resiliparse|trafilatura|rs-trafilatura
+--leave-out r|t|s|a|e rebuilds the gold without that voter (content = >= 3 of the other 4), so a tool that was
+a voter is not scored against its own votes.
 """
 import argparse, collections, json, re, sys
 from pathlib import Path
@@ -37,6 +39,9 @@ def extract(name, html):
         from resiliparse.extract.html2text import extract_plain_text
         from resiliparse.parse.encoding import bytes_to_str, detect_encoding
         return extract_plain_text(bytes_to_str(html, detect_encoding(html)), main_content=True)
+    if name == "rs-trafilatura":
+        import rs_trafilatura
+        return rs_trafilatura.extract(html).main_content or ""
     if name == "trafilatura":
         import trafilatura
         return trafilatura.extract(html) or ""
@@ -49,6 +54,7 @@ def main():
     ap.add_argument("--split", default="test")
     ap.add_argument("--pred")
     ap.add_argument("--extractor")
+    ap.add_argument("--leave-out", help="voter letter to drop from the gold: r t s a e")
     ap.add_argument("--top", type=int, default=30, help="languages counted as top languages")
     a = ap.parse_args()
     root = Path(a.data) / a.split
@@ -60,7 +66,15 @@ def main():
             out = pf.read_text(encoding="utf-8") if pf.exists() else ""
         else:
             out = extract(a.extractor, (root / "html" / (g["file_id"] + ".html")).read_bytes())
-        p, r, f = f1(out, g["main_content"])
+        gold = g["main_content"]
+        if a.leave_out:
+            seen, keep = set(), []
+            for t, tmpl, vs in g["_internal"]["blocks"]:
+                n = norm(t)
+                if not tmpl and len(vs.replace(a.leave_out, "")) >= 3 and n not in seen:
+                    keep.append(t); seen.add(n)
+            gold = "\n\n".join(keep)
+        p, r, f = f1(out, gold)
         no = norm(out)
         w = sum(norm(s) in no for s in g["with"]) / len(g["with"]) if g["with"] else None
         wo = sum(norm(s) not in no for s in g["without"]) / len(g["without"]) if g["without"] else None
