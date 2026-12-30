@@ -1,11 +1,10 @@
 """Index every HTML page of the benchmark WARCs: URL, host, page language (GlotLID v4), platform, page type hints.
-Usage: sample.py WARC_DIR GLOTLID_MODEL OUT.pkl"""
+Usage: sample.py WARC_DIR GLOTLID_MODEL OUT.pkl   (PROCS processes, default 30; broken WARC records are skipped)"""
 import sys, glob, re, pickle, fasttext
 from urllib.parse import urlsplit
 from multiprocessing import Pool
 import os
-sys.path.insert(0, os.path.join(os.environ.get("ELEK_REPO", "../elek"), "bench")); import cc_compare as C  # elek checkout
-import elek
+import elek, warcrec as W
 from resiliparse.extract.html2text import extract_plain_text
 from resiliparse.parse.encoding import bytes_to_str, detect_encoding
 from resiliparse.parse.html import HTMLTree
@@ -22,11 +21,11 @@ def work(arg):
     return w, k, url, (e + "\n" + rs)[:6000].replace("\n", " "), len(e), len(rs), len(b), types
 def items():
     for w, p in enumerate(WARCS):
-        for k, (rid, url, b) in enumerate(C.records(p)):
+        for k, (rid, url, b) in enumerate(W.records(p)):
             yield w, k, url, b
 if __name__ == "__main__":
     rows = []
-    with Pool(90) as pool:
+    with Pool(int(os.environ.get("PROCS", "30"))) as pool:
         for x in pool.imap(work, items(), chunksize=32):
             rows.append(x)
             if len(rows) % 20000 == 0: print(len(rows), flush=True)
