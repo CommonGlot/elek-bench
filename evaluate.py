@@ -2,7 +2,7 @@
 "without" snippets avoided. Tokens are Unicode words; scripts written without spaces (Chinese, Japanese,
 Thai, Lao, Khmer, Myanmar) count one token per character. Results per page, language, script and tier.
 
-Usage: python evaluate.py DATA_DIR --split test --pred PRED_DIR      (PRED_DIR/<file_id>.txt per page)
+Usage: python evaluate.py DATA_DIR --split test --pred PRED_DIR      (PRED_DIR/<file_id>.txt per page; {split} in PRED_DIR is replaced)
    or: python evaluate.py DATA_DIR --split test --extractor elek|resiliparse|trafilatura|rs-trafilatura
 --leave-out r|t|s|a|e rebuilds the gold without that voter (content = >= 3 of the other 4), so a tool that was
 a voter is not scored against its own votes.
@@ -51,22 +51,33 @@ def extract(name, html):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("data")
-    ap.add_argument("--split", default="test")
+    ap.add_argument("--split", default="test", help="split, or several: dev,test")
     ap.add_argument("--pred")
     ap.add_argument("--extractor")
     ap.add_argument("--leave-out", help="voter letter to drop from the gold: r t s a e")
+    ap.add_argument("--llm", help="folder of LLM labels (llm_label.py): score against them, on the labelled pages only")
+    ap.add_argument("--skip-empty", action="store_true", help="skip pages whose gold main content is empty")
     ap.add_argument("--top", type=int, default=30, help="languages counted as top languages")
     a = ap.parse_args()
-    root = Path(a.data) / a.split
     rows = []
-    for gf in sorted((root / "ground-truth").glob("*.json")):
+    for root, gf in [(Path(a.data) / s, gf) for s in a.split.split(",") for gf in sorted((Path(a.data) / s / "ground-truth").glob("*.json"))]:
         g = json.load(open(gf, encoding="utf-8"))
+        if a.llm:
+            lf = Path(a.llm) / (g["file_id"] + ".json")
+            if not lf.exists(): continue
+            ids, seen, keep = json.load(open(lf, encoding="utf-8"))["main_ids"], set(), []
+            for i in ids:
+                t = g["_internal"]["blocks"][i][0]; n = norm(t)
+                if n not in seen: keep.append(t); seen.add(n)
+            g["main_content"] = "\n\n".join(keep)
+            if not keep: continue  # the LLM found no main content: not scored
         if a.pred:
-            pf = Path(a.pred) / (g["file_id"] + ".txt")
+            pf = Path(a.pred.replace("{split}", root.name)) / (g["file_id"] + ".txt")
             out = pf.read_text(encoding="utf-8") if pf.exists() else ""
         else:
             out = extract(a.extractor, (root / "html" / (g["file_id"] + ".html")).read_bytes())
         gold = g["main_content"]
+        if a.skip_empty and not gold.strip(): continue
         if a.leave_out:
             seen, keep = set(), []
             for t, tmpl, vs in g["_internal"]["blocks"]:
@@ -78,7 +89,7 @@ def main():
         no = norm(out)
         w = sum(norm(s) in no for s in g["with"]) / len(g["with"]) if g["with"] else None
         wo = sum(norm(s) not in no for s in g["without"]) / len(g["without"]) if g["without"] else None
-        rows.append((g["language"], p, r, f, w, wo))
+        rows.append((g["language"], p, r, f, w, wo, g.get("second")))
     cnt = collections.Counter(l for l, *_ in rows)
     top = {l for l, _ in cnt.most_common(a.top)}
     groups = collections.defaultdict(list)
@@ -87,10 +98,13 @@ def main():
         groups["all"].append(x)
         groups["zxx (code, data)" if l.startswith("zxx_") else ("top %d languages" % a.top if l in top else "other languages")].append(x)
         groups["script " + l.split("_")[-1]].append(x)
+        if l.startswith("zxx_") and x[6]:
+            groups["zxx, second language in " + x[6].split("_")[-1]].append(x)
+            groups["zxx, second language " + ("eng_Latn" if x[6] == "eng_Latn" else "not English")].append(x)
         groups["lang " + l].append(x)
     mean = lambda v: sum(v) / len(v) if v else float("nan")
     print("| group | pages | F1 | P | R | with | without |\n|---|---|---|---|---|---|---|")
-    order = sorted(groups, key=lambda k: (not k == "all", k.startswith("lang "), k.startswith("script "), -len(groups[k])))
+    order = sorted(groups, key=lambda k: (not k == "all", k.startswith("lang "), k.startswith("script "), k.startswith("zxx,"), -len(groups[k])))
     for k in order:
         v = groups[k]
         print("| %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f |" % (k, len(v), mean([x[3] for x in v]), mean([x[1] for x in v]), mean([x[2] for x in v]),
