@@ -8,6 +8,8 @@ A multilingual benchmark for main-content extraction from web pages.
   `main_content`, `with` snippets (must be extracted), `without` snippets (must not be).
 - Labels are silver: made automatically, not reviewed by people.
 - Status: in development.
+- Data: [CommonGlot/elek-bench on Hugging Face](https://huggingface.co/datasets/CommonGlot/elek-bench): 6,798 pages
+  (train 4,800, dev 1,383, test 615) with main content chosen by Claude, HTML included (`hf_export.py`).
 
 ## How the pages were chosen
 
