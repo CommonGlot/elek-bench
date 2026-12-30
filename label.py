@@ -1,8 +1,13 @@
-"""Label main-content blocks of elek-bench pages with an LLM (Anthropic Messages API).
-Usage: llm_label.py PAGES.jsonl OUT_DIR MODEL [--limit N] [--workers W]
-Reads ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY. Writes OUT_DIR/<file_id>.json with the chosen block ids, page type
-and token usage; pages already in OUT_DIR are skipped."""
-import os, sys, json, re, time, argparse, urllib.request, concurrent.futures as cf
+"""Label elek-bench pages with Claude and export them for Hugging Face.
+
+Usage: python label.py label PAGES.jsonl OUT_DIR MODEL [--limit N] [--workers W]
+       python label.py export OUT_DIR PAGES.jsonl:LABEL_DIR:HTML_DIR [...]
+label: Claude (Anthropic Messages API; ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY) picks the main-content blocks of each
+page (pages.jsonl from pages.py). Writes LABEL_DIR/<file_id>.json with the block ids, page type and token use;
+pages already labelled are skipped.
+export: one parquet file per split (the page's "split" field) with html, blocks, main_ids and main_content
+(the chosen blocks joined by blank lines, each text once)."""
+import argparse, collections, concurrent.futures as cf, json, os, re, time, urllib.request
 SPEC = """You label web pages for a benchmark of main-content extraction. The page is given as numbered text blocks in page order.
 Pick the blocks that form the page's main content: what a reader came to this page for.
 
@@ -56,16 +61,54 @@ def one(p, a):
     r = {"file_id": p["file_id"], "model": a.model, "type": j.get("type"), "main_ids": ranges(j.get("main", ""), len(p["blocks"])),
          "raw": txt, "usage": d.get("usage")}
     json.dump(r, open(f, "w"), ensure_ascii=False); return r["usage"]
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser(); ap.add_argument("pages"); ap.add_argument("out"); ap.add_argument("model")
-    ap.add_argument("--limit", type=int); ap.add_argument("--workers", type=int, default=8); a = ap.parse_args()
+
+
+N = lambda s: re.sub(r"[\s#*>|`_\-]+", " ", s).strip().lower()
+
+
+def export(out, sets):
+    import pyarrow as pa, pyarrow.parquet as pq
+    rows = collections.defaultdict(list)
+    for s in sets:
+        pj, ld, hd = s.split(":")
+        for l in open(pj, encoding="utf-8"):
+            p = json.loads(l); lab = json.load(open(os.path.join(ld, p["file_id"] + ".json"))); b = p["blocks"]
+            seen, keep = set(), []
+            for i in lab["main_ids"]:
+                if N(b[i]) not in seen:
+                    keep.append(b[i]); seen.add(N(b[i]))
+            split = p.get("split", "train")
+            rows[split].append({"file_id": p["file_id"], "split": split, "url": p["url"], "language": p["language"], "second": p["second"],
+                                "page_type": lab["type"], "labelled_by": lab["model"], "main_content": "\n\n".join(keep),
+                                "blocks": b, "main_ids": lab["main_ids"], "html": open(os.path.join(hd, p["file_id"] + ".html"), "rb").read()})
+    os.makedirs(out, exist_ok=True)
+    for s, r in rows.items():
+        pq.write_table(pa.Table.from_pylist(r), os.path.join(out, s + ".parquet"), compression="zstd", row_group_size=200)
+        print(s, len(r), "pages,", sum(not x["main_content"].strip() for x in r), "without main content")
+
+
+def label(a):
     os.makedirs(a.out, exist_ok=True)
     P = [json.loads(l) for l in open(a.pages, encoding="utf-8")][:a.limit]
     tin = tout = done = 0
     with cf.ThreadPoolExecutor(a.workers) as ex:
         for fut in cf.as_completed([ex.submit(one, p, a) for p in P]):
-            try: u = fut.result()
-            except Exception as e: print("ERR", str(e)[:200], flush=True); continue
-            if u: tin += u["input_tokens"]; tout += u["output_tokens"]; done += 1
-            if done and done % 50 == 0: print(done, "in", tin, "out", tout, flush=True)
+            try:
+                u = fut.result()
+            except Exception as e:
+                print("ERR", str(e)[:200], flush=True); continue
+            if u:
+                tin += u["input_tokens"]; tout += u["output_tokens"]; done += 1
+            if done and done % 50 == 0:
+                print(done, "in", tin, "out", tout, flush=True)
     print("done", done, "in", tin, "out", tout)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("label"); s.add_argument("pages"); s.add_argument("out"); s.add_argument("model")
+    s.add_argument("--limit", type=int); s.add_argument("--workers", type=int, default=8)
+    s = sub.add_parser("export"); s.add_argument("out"); s.add_argument("sets", nargs="+", help="PAGES.jsonl:LABEL_DIR:HTML_DIR")
+    a = ap.parse_args()
+    label(a) if a.cmd == "label" else export(a.out, a.sets)

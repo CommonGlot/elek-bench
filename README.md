@@ -2,47 +2,60 @@
 
 A multilingual benchmark for main-content extraction from web pages.
 
-- Pages from Common Crawl (CC-MAIN-2026-51) in about 250 languages and scripts, plus pages that are mostly
-  code, URLs, HTML or data (GlotLID `zxx_*` labels).
-- Same format as [WCXB](https://huggingface.co/datasets/murrough-foley/web-content-extraction-benchmark):
-  `main_content`, `with` snippets (must be extracted), `without` snippets (must not be).
-- Labels are silver: made automatically, not reviewed by people.
-- Status: in development.
-- Data: [CommonGlot/elek-bench on Hugging Face](https://huggingface.co/datasets/CommonGlot/elek-bench): 6,798 pages
-  (train 4,800, dev 1,383, test 615) with main content chosen by Claude, HTML included (`hf_export.py`).
+- Data: [CommonGlot/elek-bench](https://huggingface.co/datasets/CommonGlot/elek-bench) on Hugging Face.
+- 6,798 Common Crawl pages in 305 language labels and 34 scripts, plus pages that are mostly code, URLs, HTML,
+  math or data (GlotLID `zxx_*` labels).
+- Main content chosen by Claude (claude-opus-5-6) block by block. Not reviewed by people.
+- Splits: train 4,800, dev 1,383, test 615 pages. One page per host; a host is in one split only.
 
-## How the pages were chosen
+## Results
 
-- Every HTML page of 12 WARC files, from 12 crawl segments.
-- Page language: GlotLID v4 on the text of two extractors.
-- One page per host. Hosts used to train the elek block model are left out.
-- At most 150 pages per language label.
-- Split by host: 30% test, 70% dev.
+Word F1 on the test split (611 pages with main content). Top 30 languages: the 30 largest Common Crawl languages.
 
-## How the labels were made
+| | all | top 30 languages | other languages | zxx (code, data) |
+|---|---|---|---|---|
+| elek | 0.837 | 0.813 | 0.892 | 0.821 |
+| rs-trafilatura | 0.769 | 0.751 | 0.834 | 0.711 |
+| Trafilatura (`include_comments=False`) | 0.741 | 0.733 | 0.794 | 0.673 |
+| Atlantic-CC extractor | 0.736 | 0.716 | 0.794 | 0.704 |
+| Resiliparse | 0.725 | 0.709 | 0.790 | 0.666 |
 
-- Units: the text blocks of the page (elek's segmentation).
-- Boilerplate: a block whose text is also on at least 2 other pages of the same host (from the same crawl).
-  Other pages that share most of the page's text (print or query variants) are not used.
-- Content: any other block kept by at least 3 of 5 extractors: Resiliparse, Trafilatura, rs-trafilatura,
-  the Atlantic-CC extractor and elek (rules only, `model=False`).
-- `with`: snippets of blocks most extractors keep. `without`: snippets of boilerplate blocks.
-
-## Limits
-
-- Silver labels follow what most extractors agree on. Text that all of them miss, or all of them keep wrongly,
-  is not corrected.
-- elek is one of the five extractors and its segmentation defines the blocks.
+- elek's second block model is trained on the train and dev splits.
 
 ## Use
 
 ```
-python evaluate.py data --split test --extractor elek
-python evaluate.py data --split test --pred my_outputs/      # one <file_id>.txt per page
+pip install pyarrow
+python evaluate.py --extractor elek                     # test split, downloaded from Hugging Face
+python evaluate.py --pred my_outputs/ --split dev,test  # one <file_id>.txt per page
 ```
 
-- Word F1 against `main_content`. Scripts written without spaces count one token per character.
+- Tokens are Unicode words. Scripts written without spaces count one token per character.
 - Results for all pages, top 30 languages, other languages, `zxx` pages, each script and each language.
+
+## Scripts
+
+- `evaluate.py`: scores an extractor or a folder of outputs.
+- `pages.py`: indexes WARC files (GlotLID v4 labels) and picks pages for language diversity: the 30 largest
+  Common Crawl languages, every script, small languages, every zxx label with different second languages.
+- `label.py`: labels pages with Claude and exports the parquet files.
+
+## How the pages were chosen
+
+- dev and test: 2,000 pages of 12 WARC files of CC-MAIN-2026-51. train: 4,800 pages of 16 other WARC files.
+- Page language: GlotLID v4 on the text of elek and Resiliparse.
+- Spread over page types and domains.
+
+## How the labels were made
+
+- Claude got the page title and the numbered text blocks (elek's segmentation) and picked the main-content blocks.
+- The same rules for every language and script (see `label.py`).
+
+## Limits
+
+- Labels come from one model. Some pages are hard to decide (listings, product pages).
+- Blocks follow elek's segmentation.
+- Groups with few pages vary a lot.
 
 ## License
 

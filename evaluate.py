@@ -1,17 +1,22 @@
-"""Score an extractor on elek-bench: word F1 against main_content, and the share of "with" snippets found and
-"without" snippets avoided. Tokens are Unicode words; scripts written without spaces (Chinese, Japanese,
-Thai, Lao, Khmer, Myanmar) count one token per character. Results per page, language, script and tier.
+"""Score a main-content extractor on elek-bench: word F1 against Claude's main content, per page, language,
+script and zxx label. Tokens are Unicode words; scripts written without spaces (Chinese, Japanese, Thai, Lao,
+Khmer, Myanmar) count one token per character. Pages without main content are skipped unless --keep-empty.
 
-Usage: python evaluate.py DATA_DIR --split test --pred PRED_DIR      (PRED_DIR/<file_id>.txt per page; {split} in PRED_DIR is replaced)
-   or: python evaluate.py DATA_DIR --split test --extractor elek|resiliparse|trafilatura|rs-trafilatura
---leave-out r|t|s|a|e rebuilds the gold without that voter (content = >= 3 of the other 4), so a tool that was
-a voter is not scored against its own votes.
-"""
-import argparse, collections, json, re, sys
-from pathlib import Path
+Usage: python evaluate.py --extractor elek                     (test split, data downloaded from Hugging Face)
+       python evaluate.py --pred my_outputs/ --split dev,test  (my_outputs/<file_id>.txt per page)
+       python evaluate.py --extractor trafilatura --save out/  (also write each output)
+Extractors: elek, elek-rules, resiliparse, trafilatura (include_comments=False), trafilatura-default,
+rs-trafilatura, atlantic-cc. --data DIR reads DIR/<split>.parquet instead of downloading."""
+import argparse, collections, os, re, urllib.request
+from multiprocessing import Pool
+import pyarrow.parquet as pq
 
-NOSP = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]")
-TOK = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]|[^\W\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]+")
+HF = "https://huggingface.co/datasets/CommonGlot/elek-bench/resolve/main/data/%s.parquet"
+NOSP = "\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff"
+TOK = re.compile("[%s]|[^\\W%s]+" % (NOSP, NOSP))
+TOP = ("eng_Latn rus_Cyrl cmn_Hani deu_Latn jpn_Jpan spa_Latn fra_Latn ita_Latn por_Latn pol_Latn nld_Latn tur_Latn "
+       "fas_Arab vie_Latn ind_Latn kor_Hang ukr_Cyrl arb_Arab ces_Latn swe_Latn hun_Latn ron_Latn ell_Grek dan_Latn "
+       "fin_Latn heb_Hebr tha_Thai hin_Deva nob_Latn slk_Latn").split()   # the 30 largest Common Crawl languages
 
 
 def tokens(t):
@@ -27,88 +32,103 @@ def f1(pred, gold):
     return pr, rc, (2 * pr * rc / (pr + rc) if o else 0.0)
 
 
-def norm(t):
-    return re.sub(r"\s+", " ", t).strip().lower()
+def load(split, data=None):
+    if data:
+        return pq.read_table(os.path.join(data, split + ".parquet")).to_pylist()
+    cache = os.path.join(os.path.expanduser("~"), ".cache", "elek-bench")
+    f = os.path.join(cache, split + ".parquet")
+    if not os.path.exists(f):
+        os.makedirs(cache, exist_ok=True)
+        urllib.request.urlretrieve(HF % split, f + ".part"); os.replace(f + ".part", f)
+    return pq.read_table(f).to_pylist()
 
 
-def extract(name, html):
-    if name == "elek":
+def extract(name, b):
+    if name in ("elek", "elek-rules"):
         import elek
-        return elek.extract(html)
+        return elek.extract(b, model=name == "elek") or ""
+    from resiliparse.parse.encoding import bytes_to_str, detect_encoding
+    h = bytes_to_str(b, detect_encoding(b))
     if name == "resiliparse":
         from resiliparse.extract.html2text import extract_plain_text
-        from resiliparse.parse.encoding import bytes_to_str, detect_encoding
-        return extract_plain_text(bytes_to_str(html, detect_encoding(html)), main_content=True)
-    if name == "rs-trafilatura":
-        import rs_trafilatura
-        return rs_trafilatura.extract(html).main_content or ""
+        from resiliparse.parse.html import HTMLTree
+        return extract_plain_text(HTMLTree.parse(h), main_content=True) or ""
     if name == "trafilatura":
         import trafilatura
-        return trafilatura.extract(html) or ""
+        return trafilatura.extract(h, include_comments=False) or ""
+    if name == "trafilatura-default":
+        import trafilatura
+        return trafilatura.extract(h) or ""
+    if name == "rs-trafilatura":
+        import rs_trafilatura
+        return rs_trafilatura.extract(h).main_content or ""
+    if name == "atlantic-cc":
+        from resiliparse._extract_rs import extract_plain_text
+        return extract_plain_text(h, main_content=True, preserve_formatting="markdown") or ""
     raise SystemExit("unknown extractor " + name)
+
+
+def _run(arg):
+    try:
+        return extract(*arg)
+    except Exception:
+        return ""
+
+
+def outputs(name, pages, workers, timeout=120):
+    """One output per page; a page that fails or takes longer than `timeout` seconds counts as empty."""
+    pool = Pool(workers, maxtasksperchild=50)
+    jobs = [pool.apply_async(_run, ((name, p["html"]),)) for p in pages]
+    out = []
+    for j in jobs:
+        try:
+            out.append(j.get(timeout=timeout))
+        except Exception:
+            out.append("")
+    pool.terminate()
+    return out
+
+
+def report(rows):
+    groups = collections.defaultdict(list)
+    for l, second, p, r, f in rows:
+        groups["all"].append((p, r, f))
+        groups["zxx (code, data)" if l.startswith("zxx_") else ("top 30 languages" if l in TOP else "other languages")].append((p, r, f))
+        groups["script " + l.split("_")[-1]].append((p, r, f))
+        if l.startswith("zxx_") and second:
+            groups["zxx, second language in " + second.split("_")[-1]].append((p, r, f))
+            groups["zxx, second language " + ("eng_Latn" if second == "eng_Latn" else "not English")].append((p, r, f))
+        groups["lang " + l].append((p, r, f))
+    mean = lambda v: sum(v) / len(v)
+    print("| group | pages | F1 | P | R |\n|---|---|---|---|---|")
+    for k in sorted(groups, key=lambda k: (k != "all", k.startswith("lang "), k.startswith("script "), k.startswith("zxx,"), -len(groups[k]))):
+        v = groups[k]
+        print("| %s | %d | %.3f | %.3f | %.3f |" % (k, len(v), mean([x[2] for x in v]), mean([x[0] for x in v]), mean([x[1] for x in v])))
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("data")
     ap.add_argument("--split", default="test", help="split, or several: dev,test")
-    ap.add_argument("--pred")
+    ap.add_argument("--data", help="folder with <split>.parquet (default: download from Hugging Face)")
     ap.add_argument("--extractor")
-    ap.add_argument("--leave-out", help="voter letter to drop from the gold: r t s a e")
-    ap.add_argument("--llm", help="folder of LLM labels (llm_label.py): score against them, on the labelled pages only")
-    ap.add_argument("--skip-empty", action="store_true", help="skip pages whose gold main content is empty")
-    ap.add_argument("--top", type=int, default=30, help="languages counted as top languages")
+    ap.add_argument("--pred", help="folder of outputs, <file_id>.txt per page")
+    ap.add_argument("--save", help="write each extractor output to SAVE/<file_id>.txt")
+    ap.add_argument("--workers", type=int, default=os.cpu_count())
+    ap.add_argument("--keep-empty", action="store_true", help="also score pages without main content")
     a = ap.parse_args()
-    rows = []
-    for root, gf in [(Path(a.data) / s, gf) for s in a.split.split(",") for gf in sorted((Path(a.data) / s / "ground-truth").glob("*.json"))]:
-        g = json.load(open(gf, encoding="utf-8"))
-        if a.llm:
-            lf = Path(a.llm) / (g["file_id"] + ".json")
-            if not lf.exists(): continue
-            ids, seen, keep = json.load(open(lf, encoding="utf-8"))["main_ids"], set(), []
-            for i in ids:
-                t = g["_internal"]["blocks"][i][0]; n = norm(t)
-                if n not in seen: keep.append(t); seen.add(n)
-            g["main_content"] = "\n\n".join(keep)
-            if not keep: continue  # the LLM found no main content: not scored
-        if a.pred:
-            pf = Path(a.pred.replace("{split}", root.name)) / (g["file_id"] + ".txt")
-            out = pf.read_text(encoding="utf-8") if pf.exists() else ""
-        else:
-            out = extract(a.extractor, (root / "html" / (g["file_id"] + ".html")).read_bytes())
-        gold = g["main_content"]
-        if a.skip_empty and not gold.strip(): continue
-        if a.leave_out:
-            seen, keep = set(), []
-            for t, tmpl, vs in g["_internal"]["blocks"]:
-                n = norm(t)
-                if not tmpl and len(vs.replace(a.leave_out, "")) >= 3 and n not in seen:
-                    keep.append(t); seen.add(n)
-            gold = "\n\n".join(keep)
-        p, r, f = f1(out, gold)
-        no = norm(out)
-        w = sum(norm(s) in no for s in g["with"]) / len(g["with"]) if g["with"] else None
-        wo = sum(norm(s) not in no for s in g["without"]) / len(g["without"]) if g["without"] else None
-        rows.append((g["language"], p, r, f, w, wo, g.get("second")))
-    cnt = collections.Counter(l for l, *_ in rows)
-    top = {l for l, _ in cnt.most_common(a.top)}
-    groups = collections.defaultdict(list)
-    for x in rows:
-        l = x[0]
-        groups["all"].append(x)
-        groups["zxx (code, data)" if l.startswith("zxx_") else ("top %d languages" % a.top if l in top else "other languages")].append(x)
-        groups["script " + l.split("_")[-1]].append(x)
-        if l.startswith("zxx_") and x[6]:
-            groups["zxx, second language in " + x[6].split("_")[-1]].append(x)
-            groups["zxx, second language " + ("eng_Latn" if x[6] == "eng_Latn" else "not English")].append(x)
-        groups["lang " + l].append(x)
-    mean = lambda v: sum(v) / len(v) if v else float("nan")
-    print("| group | pages | F1 | P | R | with | without |\n|---|---|---|---|---|---|---|")
-    order = sorted(groups, key=lambda k: (not k == "all", k.startswith("lang "), k.startswith("script "), k.startswith("zxx,"), -len(groups[k])))
-    for k in order:
-        v = groups[k]
-        print("| %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f |" % (k, len(v), mean([x[3] for x in v]), mean([x[1] for x in v]), mean([x[2] for x in v]),
-              mean([x[4] for x in v if x[4] is not None]), mean([x[5] for x in v if x[5] is not None])))
+    if not (a.extractor or a.pred):
+        ap.error("give --extractor or --pred")
+    pages = [p for s in a.split.split(",") for p in load(s, a.data) if a.keep_empty or p["main_content"].strip()]
+    if a.pred:
+        outs = [open(os.path.join(a.pred, p["file_id"] + ".txt"), encoding="utf-8").read()
+                if os.path.exists(os.path.join(a.pred, p["file_id"] + ".txt")) else "" for p in pages]
+    else:
+        outs = outputs(a.extractor, pages, a.workers)
+    if a.save:
+        os.makedirs(a.save, exist_ok=True)
+        for p, o in zip(pages, outs):
+            open(os.path.join(a.save, p["file_id"] + ".txt"), "w", encoding="utf-8").write(o)
+    report([(p["language"], p["second"], *f1(o, p["main_content"])) for p, o in zip(pages, outs)])
 
 
 if __name__ == "__main__":
