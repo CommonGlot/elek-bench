@@ -1,10 +1,12 @@
 """Label elek-bench pages with Claude and export them for Hugging Face.
 
 Usage: python label.py label PAGES.jsonl OUT_DIR MODEL [--limit N] [--workers W]
+       python label.py useful PAGES.jsonl OUT_DIR MODEL [--workers W]
        python label.py export OUT_DIR PAGES.jsonl:LABEL_DIR:HTML_DIR [...]
 label: Claude (Anthropic Messages API; ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY) picks the main-content blocks of each
 page (pages.jsonl from pages.py). Writes LABEL_DIR/<file_id>.json with the block ids, page type and token use;
 pages already labelled are skipped.
+useful: scores elek's extracted text 0-3 as text data (the useful_score column; claude-opus-5-5 was used).
 export: one parquet file per split (the page's "split" field) with html, blocks, main_ids and main_content
 (the chosen blocks joined by blank lines, each text once)."""
 import argparse, collections, concurrent.futures as cf, json, os, re, time, urllib.request
@@ -35,8 +37,8 @@ def page_text(p, per=400, total=60000):
         if n > total: out.append("[%d-%d] (more blocks not shown)" % (i, len(p["blocks"]) - 1)); break
         out.append(line)
     return "URL: %s\nHTML title: %s\n\n%s" % (p["url"], p["title"], "\n".join(out))
-def call(model, text, tries=6):
-    body = {"model": model, "max_tokens": 3000, "system": SPEC, "messages": [{"role": "user", "content": text}]}
+def call(model, text, tries=6, system=None, max_tokens=3000):
+    body = {"model": model, "max_tokens": max_tokens, "system": system or SPEC, "messages": [{"role": "user", "content": text}]}
     url = os.environ["ANTHROPIC_BASE_URL"].rstrip("/") + "/v1/messages"
     h = {"content-type": "application/json", "x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01"}
     for t in range(tries):
@@ -62,6 +64,42 @@ def one(p, a):
          "raw": txt, "usage": d.get("usage")}
     json.dump(r, open(f, "w"), ensure_ascii=False); return r["usage"]
 
+
+USEFUL_SPEC = """You judge web pages for a multilingual pretraining corpus. You get the URL, the HTML title and the text an extractor took
+from the page (long texts are cut in the middle, marked " [...] "). Decide whether this text is useful training data.
+
+Score:
+3 = good: coherent, substantive text a reader can learn from or enjoy: articles, news, stories, essays, encyclopedic or
+    educational text, documentation, tutorials, forum threads and Q&A with real content, reviews, laws and official texts,
+    religious and literary texts, poetry, recipes, product pages with real descriptive text, code or math with explanation.
+2 = some value: real human text, but thin or mostly formulaic: short announcements, a few sentences of description,
+    listings whose items have real short texts, data or code without explanation.
+1 = little value: mostly boilerplate, navigation, lists of links or titles, tag clouds, contact or login pages, cookie or
+    error notices, keyword or SEO spam, auto-generated filler, near-empty templates, text broken by wrong encoding.
+0 = nothing: empty, error page, parked domain, placeholder, or gibberish.
+
+Rules:
+- Every language and script counts the same. Never lower a score because of the language, a small language, mixed
+  languages, a dialect or a spelling. Judge only what the text is.
+- Do not judge topic, opinions or safety; judge only whether the text is real, coherent content.
+- Judge the text you get, not what the page might contain.
+
+Reply with JSON only: {"score": 0-3, "reason": "<at most 12 English words>"}"""
+def useful_text(p, head=3000, tail=1000):
+    t = re.sub(r"[ \t]+", " ", p["text"]).strip()
+    if len(t) > head + tail: t = t[:head] + " [...] " + t[-tail:]
+    return "URL: %s\nHTML title: %s\n\nText:\n%s" % (p["url"], p["title"], t or "(empty)")
+def useful_one(p, a):
+    f = os.path.join(a.out, p["file_id"] + ".json")
+    if os.path.exists(f): return None
+    d = call(a.model, useful_text(p), system=USEFUL_SPEC, max_tokens=600)
+    txt = "".join(c.get("text", "") for c in d["content"] if c.get("type") == "text")
+    m = re.search(r"\{.*\}", txt, re.S)
+    try: j = json.loads(m.group(0)); s = int(j["score"])
+    except Exception: j, s = {}, -1
+    json.dump({"file_id": p["file_id"], "model": a.model, "score": s, "reason": j.get("reason", ""), "raw": txt, "stop_reason": d.get("stop_reason"), "usage": d.get("usage")},
+              open(f, "w"), ensure_ascii=False)
+    return d.get("usage")
 
 N = lambda s: re.sub(r"[\s#*>|`_\-]+", " ", s).strip().lower()
 
@@ -92,7 +130,7 @@ def label(a):
     P = [json.loads(l) for l in open(a.pages, encoding="utf-8")][:a.limit]
     tin = tout = done = 0
     with cf.ThreadPoolExecutor(a.workers) as ex:
-        for fut in cf.as_completed([ex.submit(one, p, a) for p in P]):
+        for fut in cf.as_completed([ex.submit(useful_one if a.cmd == "useful" else one, p, a) for p in P]):
             try:
                 u = fut.result()
             except Exception as e:
@@ -109,6 +147,9 @@ if __name__ == "__main__":
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("label"); s.add_argument("pages"); s.add_argument("out"); s.add_argument("model")
     s.add_argument("--limit", type=int); s.add_argument("--workers", type=int, default=8)
+    s = sub.add_parser("useful", help="score elek's text of each page 0-3 (PAGES.jsonl: file_id, url, title, text)")
+    s.add_argument("pages"); s.add_argument("out"); s.add_argument("model")
+    s.add_argument("--limit", type=int); s.add_argument("--workers", type=int, default=8)
     s = sub.add_parser("export"); s.add_argument("out"); s.add_argument("sets", nargs="+", help="PAGES.jsonl:LABEL_DIR:HTML_DIR")
     a = ap.parse_args()
-    label(a) if a.cmd == "label" else export(a.out, a.sets)
+    export(a.out, a.sets) if a.cmd == "export" else label(a)

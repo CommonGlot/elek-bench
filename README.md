@@ -7,6 +7,7 @@ A multilingual benchmark for main-content extraction from web pages.
   math or data (GlotLID `zxx_*` labels).
 - Main content chosen by Claude (claude-opus-5-6) block by block. Not reviewed by people.
 - Splits: train 4,800, dev 1,383, test 615 pages. One page per host; a host is in one split only.
+- Each page also has a usefulness score (0-3) of elek's extracted text, by Claude (claude-opus-5-5).
 
 ## Results
 
@@ -38,7 +39,7 @@ python evaluate.py --pred my_outputs/ --split dev,test  # one <file_id>.txt per 
 - `evaluate.py`: scores an extractor or a folder of outputs.
 - `pages.py`: indexes WARC files (GlotLID v4 labels) and picks pages for language diversity: the 30 largest
   Common Crawl languages, every script, small languages, every zxx label with different second languages.
-- `label.py`: labels pages with Claude and exports the parquet files.
+- `label.py`: labels the main-content blocks and the usefulness of each page with Claude, and exports the parquet files.
 
 ## How the pages were chosen
 
